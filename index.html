@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>BGP Simulator</title>
+<style>
+body{font-family:sans-serif;max-width:900px;margin:40px auto;padding:0 20px;}
+h1{margin-bottom:4px;}
+p.sub{color:#666;margin-top:0;}
+.row{margin:12px 0;}
+label{font-weight:bold;display:block;margin-bottom:4px;}
+input[type=file]{display:block;}
+input[type=number]{padding:5px;font-size:14px;width:240px;}
+button{padding:10px 28px;font-size:15px;background:#0066cc;color:#fff;border:none;border-radius:4px;cursor:pointer;margin-top:16px;}
+button:disabled{background:#aaa;cursor:default;}
+#status{margin-top:14px;padding:10px;background:#f5f5f5;border-left:4px solid #ccc;font-family:monospace;font-size:13px;}
+#status.ok{border-color:#2a2;}
+#status.err{border-color:#c00;color:#c00;}
+#dlrow{margin-top:12px;display:none;}
+table{width:100%;border-collapse:collapse;margin-top:16px;font-size:12px;}
+th,td{border:1px solid #ddd;padding:5px 8px;text-align:left;}
+th{background:#f0f0f0;font-size:11px;text-transform:uppercase;}
+#results{display:none;margin-top:20px;}
+</style>
+</head>
+<body>
+<h1>BGP Simulator</h1>
+<p class="sub">Runs entirely in your browser via WebAssembly — no data is sent anywhere.</p>
+
+<div class="row">
+  <label>1. AS Graph (CAIDA .txt file)</label>
+  <input type="file" id="f-graph">
+</div>
+<div class="row">
+  <label>2. Announcements CSV (seed_asn, prefix, rov_invalid)</label>
+  <input type="file" id="f-anns">
+</div>
+<div class="row">
+  <label>3. ROV ASNs CSV</label>
+  <input type="file" id="f-rov">
+</div>
+<div class="row">
+  <label>4. Filter by ASN (optional — leave blank for all)</label>
+  <input type="number" id="asn" placeholder="e.g. 15169">
+</div>
+
+<button id="btn" disabled>Run Simulation</button>
+
+<div id="status">Loading WASM engine...</div>
+
+<div id="dlrow">
+  <a id="dllink" href="#" download="bgp_results.csv">⬇ Download full results CSV</a>
+</div>
+
+<div id="results">
+  <b id="rcount"></b>
+  <table>
+    <thead><tr><th>ASN</th><th>Prefix</th><th>AS Path</th></tr></thead>
+    <tbody id="tbody"></tbody>
+  </table>
+  <p style="color:#666;font-size:12px;">Showing first 500 rows. Use the download link above for all results.</p>
+</div>
+
+<script>
+let Mod=null, runSim=null, ready=false;
+
+// Load WASM module
+const s=document.createElement('script');
+s.src='bgp_sim.js';
+s.onload=()=>{
+  BGPModule().then(m=>{
+    Mod=m;
+    runSim=m.cwrap('run_sim','number',['string','string','string','string']);
+    ready=true;
+    setStatus('Engine ready. Select your three files and click Run.','');
+    checkBtn();
+  }).catch(e=>setStatus('Engine load failed: '+e,'err'));
+};
+s.onerror=()=>setStatus('bgp_sim.js not found — run build.sh first.','err');
+document.head.appendChild(s);
+
+function setStatus(msg,cls){
+  const el=document.getElementById('status');
+  el.textContent=msg; el.className=cls||'';
+}
+
+['f-graph','f-anns','f-rov'].forEach(id=>
+  document.getElementById(id).addEventListener('change',checkBtn));
+
+function checkBtn(){
+  const ok=ready&&['f-graph','f-anns','f-rov'].every(id=>document.getElementById(id).files.length>0);
+  document.getElementById('btn').disabled=!ok;
+}
+
+function readBytes(file){
+  return new Promise((res,rej)=>{
+    const r=new FileReader();
+    r.onload=e=>res(new Uint8Array(e.target.result));
+    r.onerror=rej;
+    r.readAsArrayBuffer(file);
+  });
+}
+
+document.getElementById('btn').addEventListener('click',async()=>{
+  const btn=document.getElementById('btn');
+  btn.disabled=true;
+  document.getElementById('results').style.display='none';
+  document.getElementById('dlrow').style.display='none';
+
+  try{
+    setStatus('Reading files...','');
+    const [gb,ab,rb]=await Promise.all([
+      readBytes(document.getElementById('f-graph').files[0]),
+      readBytes(document.getElementById('f-anns').files[0]),
+      readBytes(document.getElementById('f-rov').files[0]),
+    ]);
+
+    setStatus('Writing to WASM filesystem...','');
+    await new Promise(r=>setTimeout(r,10));
+    Mod.FS.writeFile('/graph.txt',gb);
+    Mod.FS.writeFile('/anns.csv',ab);
+    Mod.FS.writeFile('/rov.csv',rb);
+
+    setStatus('Running simulation — please wait...','');
+    await new Promise(r=>setTimeout(r,10));
+
+    const t=performance.now();
+    const rc=runSim('/graph.txt','/anns.csv','/rov.csv','/out.csv');
+    const elapsed=((performance.now()-t)/1000).toFixed(1);
+
+    ['/graph.txt','/anns.csv','/rov.csv'].forEach(p=>{try{Mod.FS.unlink(p);}catch(e){}});
+
+    if(rc===3){setStatus('Error: cycle detected in graph.','err');btn.disabled=false;return;}
+    if(rc!==0){setStatus('Error: simulation failed (code '+rc+').','err');btn.disabled=false;return;}
+
+    const csv=Mod.FS.readFile('/out.csv',{encoding:'utf8'});
+    try{Mod.FS.unlink('/out.csv');}catch(e){}
+
+    // Filter by ASN
+    const asnF=document.getElementById('asn').value.trim();
+    const lines=csv.split('\n');
+    let rows=lines.slice(1).filter(l=>l.trim());
+    if(asnF) rows=rows.filter(l=>l.startsWith(asnF+','));
+
+    setStatus(`Done in ${elapsed}s — ${rows.length.toLocaleString()} rows.`,'ok');
+
+    // Download link
+    const out=[lines[0],...rows].join('\n');
+    document.getElementById('dllink').href=URL.createObjectURL(new Blob([out],{type:'text/csv'}));
+    document.getElementById('dlrow').style.display='block';
+
+    // Table (first 500)
+    document.getElementById('rcount').textContent=
+      rows.length.toLocaleString()+' rows'+(asnF?' for ASN '+asnF:'');
+    document.getElementById('tbody').innerHTML=rows.slice(0,500).map(line=>{
+      const c1=line.indexOf(','),c2=line.indexOf(',',c1+1);
+      const asn=line.slice(0,c1),prefix=line.slice(c1+1,c2),path=line.slice(c2+1).replace(/^"|"$/g,'');
+      return `<tr><td>${asn}</td><td>${prefix}</td><td>${path}</td></tr>`;
+    }).join('');
+    document.getElementById('results').style.display='block';
+
+  }catch(err){
+    setStatus('Error: '+err.message,'err');
+    console.error(err);
+  }
+  btn.disabled=false;
+});
+</script>
+</body>
+</html>
